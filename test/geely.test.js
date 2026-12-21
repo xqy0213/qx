@@ -20,7 +20,7 @@ const storage = () => ({geely_val: JSON.stringify(account)});
 
 // 只提供 QX 接口，任何未预期请求都会留在 calls 中，禁止访问网络。
 async function run(replies, {db = storage(), request, random = 0, time = '2026-12-31T16:01:00Z'} = {}) {
-    const calls = [], logs = [];
+    const calls = [], logs = [], notifications = [];
     let active = 0, peak = 0, done = 0;
     const math = Object.create(Math);
     math.random = () => random;
@@ -35,7 +35,10 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
                 valueForKey: key => db[key],
                 setValueForKey(value, key) { db[key] = value; return true; }
             },
-            $notify: (...args) => logs.push(args.join(' ')),
+            $notify: (...args) => {
+                notifications.push(args.join(' '));
+                logs.push(args.join(' '));
+            },
             $task: {fetch: async options => {
                 const url = new URL(options.url);
                 calls.push({url, headers: options.headers, method: options.method,
@@ -56,7 +59,7 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
     assert.equal(done, 1);
     assert.ok(!logs.join('').includes(account.token));
     assert.ok(calls.every(c => c.url.origin === 'https://app.geely.com'));
-    return {calls, paths: calls.map(c => c.url.pathname), log: logs.join('\n'), peak};
+    return {calls, paths: calls.map(c => c.url.pathname), log: logs.join('\n'), peak, notifications};
 }
 
 test('请求头采集不需要请求体，保留 19 位用户 ID 和版本号', async () => {
@@ -121,14 +124,42 @@ test('旧版已赞记录可复用，统计单项超时仍展示另一项', async
     assert.match(log, /能量体：5/);
 });
 
-test('配置仅匹配吉利目标请求，任务指向同一个本地文件', () => {
+test('进入「我的」提示获取 Token，首次缺少用户 ID 时引导补齐，重复进入也提示', async () => {
+    const db = {};
+    const headers = {Token: account.token, deviceSN: account.devicesn};
+    const mine = {method: 'GET', url: 'https://app.geely.com/my/getMyCenterCounts', headers};
+    const first = await run([], {db, request: mine});
+    assert.match(first.notifications.join(''), /Token.*我的动态/s);
+    const request = {method: 'POST', url: 'https://api-gw-toc.geely.com' + feed, headers: {...headers, gl_user_id: userId}};
+    const updated = await run([], {db, request});
+    assert.match(updated.notifications.join(''), /Token/);
+    const saved = db.geely_val;
+    for (const req of [request, mine]) {
+        const repeated = await run([], {db, request: req});
+        assert.equal(repeated.notifications.length, 1);
+        assert.match(repeated.notifications[0], /Token.*未变化/);
+        assert.equal(db.geely_val, saved);
+        assert.equal(repeated.calls.length, 0);
+    }
+    assert.equal(JSON.parse(saved).userId, userId);
+});
+
+test('吉利重写从 GitHub 加载，覆盖「我的」和「我的动态」，定时任务仍使用本地文件', () => {
     const config = readFileSync(require.resolve('../config/quantumult.conf'), 'utf8');
-    const rule = config.split(/\r?\n/).find(line => line.endsWith(' url script-request-header geely.js'));
+    const remote = 'https://raw.githubusercontent.com/xqy0213/qx/master/geely.js';
+    const rule = config.split(/\r?\n/).find(line => line.endsWith(' url script-request-header ' + remote));
     assert.ok(rule && source.includes(rule));
     const regex = new RegExp(rule.split(' ')[0]);
     assert.ok(regex.test('https://api-gw-toc.geely.com' + feed));
     assert.ok(regex.test('https://app.geely.com' + feed + '?v=2'));
     assert.ok(!regex.test('https://app.geely.com' + like));
+    const mine = config.split(/\r?\n/).find(line => line.endsWith(' url script-response-body ' + remote));
+    assert.ok(mine && source.includes(mine));
+    const matchMine = new RegExp(mine.split(' ')[0]);
+    assert.ok(matchMine.test('https://app.geely.com/my/getMyCenterCounts'));
+    assert.ok(matchMine.test('https://app.geely.com/my/getActionPost?foo=1'));
+    assert.ok(!matchMine.test('https://app.geely.com/my/getActionPostExtra'));
+    assert.ok(!matchMine.test('https://app.geely.com' + sign));
     assert.match(config, /^3 0 \* \* \* geely\.js, tag=吉利汽车签到/m);
     assert.match(config, /^hostname = .*api-gw-toc\.geely\.com/m);
 });

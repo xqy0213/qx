@@ -1,12 +1,13 @@
 /*
 吉利汽车签到 · Quantumult X / Node.js 18+
-将 geely.js 放入 Quantumult X/Scripts，合并下方配置（保留其他 hostname）。
-启用重写并刷新吉利汽车「我的动态」一次。已有完整 geely_val 可直接用。
+重写从 GitHub 加载，定时任务使用 Quantumult X/Scripts 中的 geely.js。合并配置时保留其他 hostname。
+启用重写后进入吉利汽车「我的」，若提示缺少用户 ID，再刷新「我的动态」。
 青龙环境变量 geely_val={"token":"登录令牌","devicesn":"设备号","userId":"字符串ID","appVersion":"4.0.0"}
 版本号可选，QX 从请求头自动更新。每天按北京时间记录进度。
 
 [rewrite_local]
-^https:\/\/(?:api-gw-toc|app)\.geely\.com\/api\/v2\/topicContent\/queryMy(?:\?.*)?$ url script-request-header geely.js
+^https?:\/\/app\.geely\.com\/my\/(?:getMyCenterCounts|getActionPost)(?:\?.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/geely.js
+^https:\/\/(?:api-gw-toc|app)\.geely\.com\/api\/v2\/topicContent\/queryMy(?:\?.*)?$ url script-request-header https://raw.githubusercontent.com/xqy0213/qx/master/geely.js
 
 [task_local]
 3 0 * * * geely.js, tag=吉利汽车签到, enabled=true
@@ -59,9 +60,15 @@ function capture() {
     const same = prev.token === token && prev.devicesn === devicesn;
     const userId = headers.gl_user_id || (same ? prev.userId : undefined);
     const appVersion = headers.appversion || headers.gl_app_version || (same ? prev.appVersion : undefined);
-    if (same && userId === prev.userId && appVersion === prev.appVersion) return;
-    if (!save(accountKey, {token, devicesn, userId, appVersion})) throw new Error('登录信息保存失败');
-    messages.push(userId ? '已更新登录信息' : '请打开「我的动态」刷新一次');
+    const unchanged = same && userId === prev.userId && appVersion === prev.appVersion;
+    if (!unchanged && !save(accountKey, {token, devicesn, userId, appVersion})) {
+        throw new Error('登录信息保存失败');
+    }
+    // 每次命中都反馈采集结果，避免重复写入或在通知中显示实际凭据。
+    messages.push(unchanged ? '已获取 Token，登录信息未变化' : '已获取 Token，登录信息已保存');
+    if (typeof userId !== 'string' || !/^\d+$/.test(userId)) {
+        messages.push('缺少用户 ID，请打开「我的动态」下拉刷新一次');
+    }
 }
 
 // QX 直接使用内置网络接口和超时。Node 使用原生 fetch，无需安装依赖。
