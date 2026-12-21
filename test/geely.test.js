@@ -1,0 +1,165 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const {createHash} = require('node:crypto');
+const vm = require('node:vm');
+
+const source = readFileSync(require.resolve('../geely.js'), 'utf8');
+const userId = '1234567890123456789';
+const account = {token: 'test-token', devicesn: 'test-device', userId};
+const id = '2000000000000000001';
+const feed = '/api/v2/topicContent/queryMy';
+const like = '/api/v2/like/likeOrDisLike/risk';
+const sign = '/api/v1/userSign/sign/risk';
+const stats = '/api/v1/userSign/getSignMsg';
+const energy = '/api/v1/growthSystem/energyBody/summary';
+const ok = {code: 'success', message: 'ok'};
+const fail = {code: 'fail', message: '失败'};
+const page = (likeFlag, total = 1) => ({...ok, data: {total, list: [{id, likeFlag}]}});
+const storage = () => ({geely_val: JSON.stringify(account)});
+
+// 只提供 QX 接口，任何未预期请求都会留在 calls 中，禁止访问网络。
+async function run(replies, {db = storage(), request, random = 0, time = '2026-12-31T16:01:00Z'} = {}) {
+    const calls = [], logs = [];
+    let active = 0, peak = 0, done = 0;
+    const math = Object.create(Math);
+    math.random = () => random;
+    class Clock extends Date {
+        static now() { return Date.parse(time); }
+    }
+    await new Promise(resolve => {
+        const context = {
+            Math: math, Date: Clock,
+            console: {log: (...args) => logs.push(args.join(' '))},
+            $prefs: {
+                valueForKey: key => db[key],
+                setValueForKey(value, key) { db[key] = value; return true; }
+            },
+            $notify: (...args) => logs.push(args.join(' ')),
+            $task: {fetch: async options => {
+                const url = new URL(options.url);
+                calls.push({url, headers: options.headers, method: options.method,
+                    body: options.body && JSON.parse(options.body)});
+                peak = Math.max(peak, ++active);
+                const reply = replies.shift();
+                await Promise.resolve();
+                active--;
+                if (reply instanceof Error) throw reply;
+                return {statusCode: 200, body: JSON.stringify(reply || ok)};
+            }},
+            setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
+            $done() { done++; resolve(); }
+        };
+        if (request) context.$request = request;
+        vm.runInNewContext(source, context, {timeout: 1000});
+    });
+    assert.equal(done, 1);
+    assert.ok(!logs.join('').includes(account.token));
+    assert.ok(calls.every(c => c.url.origin === 'https://app.geely.com'));
+    return {calls, paths: calls.map(c => c.url.pathname), log: logs.join('\n'), peak};
+}
+
+test('请求头采集不需要请求体，保留 19 位用户 ID 和版本号', async () => {
+    const db = {};
+    const headers = {deviceSN: account.devicesn, Token: account.token, GL_USER_ID: userId, AppVersion: '4.3.2'};
+    const {calls} = await run([], {db, request: {method: 'POST', headers}});
+    assert.equal(calls.length, 0);
+    assert.deepEqual(JSON.parse(db.geely_val), {...account, appVersion: '4.3.2'});
+    const task = await run([page(false)], {db});
+    assert.equal(task.calls[0].headers.appVersion, '4.3.2');
+});
+
+test('冷启动无外部依赖，先点赞后签到，统计并发且按北京时间跨月', async () => {
+    const db = storage();
+    const {calls, paths, peak, log} = await run([page(false), ok, ok,
+        {...ok, data: {continuousSignDay: 7}}, {...ok, data: {total: '12.00'}}], {db});
+    assert.deepEqual(paths, [feed, like, sign, stats, energy]);
+    assert.deepEqual(calls[0].body, {pageSize: 20, contentType: 1, userId, pageNum: 1});
+    assert.equal(calls[1].body.flag, 'false');
+    assert.equal(calls[1].body.sourceId, id);
+    assert.equal(calls[1].body.sourceType, 2);
+    assert.deepEqual(calls[3].body, {year: '2027', month: '1'});
+    assert.equal(calls[4].method, 'GET');
+    assert.equal(peak, 2);
+    assert.match(log, /7天/);
+    assert.match(log, /能量体：12/);
+    assert.deepEqual((await run([], {db})).paths, []);
+    assert.equal((await run([page(false)], {db, time: '2027-01-01T16:01:00Z'})).paths[0], feed);
+});
+
+test('随机抽到最后一页，取消赞、重新赞和签到的签名逐一对照 Node 标准库', async () => {
+    const {calls, paths} = await run([page(false, 41), page(true, 41), ok, ok, ok], {random: 0.9999});
+    assert.deepEqual(paths, [feed, feed, like, like, sign, stats, energy]);
+    assert.equal(calls[1].body.pageNum, 3);
+    assert.deepEqual(calls.slice(2, 4).map(c => c.body.flag), ['true', 'false']);
+    for (const {body, headers} of calls.slice(2, 5)) {
+        const data = Object.keys(body).sort().map(k => k + '=' + body[k]).join('&');
+        const expected = createHash('md5').update(data + "0]3K@'9MK+6Jf").digest('hex');
+        assert.equal(headers['X-Data-Sign'], expected);
+    }
+});
+
+test('列表或点赞失败停止，保留待补赞目标，签到失败不重复点赞', async () => {
+    for (const reply of [new Error('offline'), {code:'tokenExpired'}, page(null), {...ok, data:{list:[]}}]) {
+        assert.deepEqual((await run([reply])).paths, [feed]);
+    }
+    assert.deepEqual((await run([page(true), fail])).paths, [feed, like]);
+    const db = storage();
+    assert.deepEqual((await run([page(true), ok, fail], {db})).paths, [feed, like, like]);
+    const retry = await run([ok, fail], {db});
+    assert.deepEqual(retry.paths.slice(0, 2), [like, sign]);
+    assert.equal(retry.calls[0].body.sourceId, id);
+    assert.equal(retry.calls[0].body.flag, 'false');
+    assert.equal((await run([ok], {db})).paths[0], sign);
+});
+
+test('旧版已赞记录可复用，统计单项超时仍展示另一项', async () => {
+    const db = storage();
+    db['geely_like_' + userId] = JSON.stringify({day: '2027-01-01'});
+    const {paths, log} = await run([ok, new Error('timeout'), {...ok, data:{total: '5'}}], {db});
+    assert.deepEqual(paths, [sign, stats, energy]);
+    assert.match(log, /能量体：5/);
+});
+
+test('配置仅匹配吉利目标请求，任务指向同一个本地文件', () => {
+    const config = readFileSync(require.resolve('../config/quantumult.conf'), 'utf8');
+    const rule = config.split(/\r?\n/).find(line => line.endsWith(' url script-request-header geely.js'));
+    assert.ok(rule && source.includes(rule));
+    const regex = new RegExp(rule.split(' ')[0]);
+    assert.ok(regex.test('https://api-gw-toc.geely.com' + feed));
+    assert.ok(regex.test('https://app.geely.com' + feed + '?v=2'));
+    assert.ok(!regex.test('https://app.geely.com' + like));
+    assert.match(config, /^3 0 \* \* \* geely\.js, tag=吉利汽车签到/m);
+    assert.match(config, /^hostname = .*api-gw-toc\.geely\.com/m);
+});
+
+test('青龙复用现有环境变量和 box.dat，成功后不重复签到', async () => {
+    const calls = [], notifications = [];
+    let saved = JSON.stringify({other: 'unchanged'});
+    const context = {
+        process: {env: {GEELY_VAL: JSON.stringify(account)}},
+        module: {exports: {}}, AbortSignal, console: {log() {}},
+        require: name => {
+            if (name === 'crypto') return require('node:crypto');
+            if (name === './sendNotify') return {sendNotify: (_, message) => notifications.push(message)};
+            if (name === 'fs') return {
+                existsSync: () => true, readFileSync: () => saved,
+                writeFileSync: (_, data) => { saved = data; }
+            };
+            throw Error('不应加载 ' + name);
+        },
+        fetch: async url => {
+            const path = new URL(url).pathname;
+            calls.push(path);
+            return {status: 200, text: async () => JSON.stringify(path === feed ? page(false) : ok)};
+        }
+    };
+    await vm.runInNewContext(source, {...context});
+    await vm.runInNewContext(source, {...context});
+    assert.deepEqual(calls, [feed, like, sign, stats, energy]);
+    assert.equal(JSON.parse(saved).other, 'unchanged');
+    assert.ok(!saved.includes(account.token));
+    assert.equal(notifications.length, 2);
+    assert.match(notifications[1], /今日已签到/);
+    assert.equal(context.process.exitCode, undefined);
+});
