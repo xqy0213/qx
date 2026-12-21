@@ -35,13 +35,10 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
                 valueForKey: key => db[key],
                 setValueForKey(value, key) { db[key] = value; return true; }
             },
-            $notify: (...args) => {
-                notifications.push(args.join(' '));
-                logs.push(args.join(' '));
-            },
+            $notify: (...args) => notifications.push(args.join(' ')),
             $task: {fetch: async options => {
                 const url = new URL(options.url);
-                calls.push({url, headers: options.headers, method: options.method,
+                calls.push({url, headers: options.headers, method: options.method, logAtStart: logs.at(-1),
                     body: options.body && JSON.parse(options.body)});
                 peak = Math.max(peak, ++active);
                 const reply = replies.shift();
@@ -57,7 +54,9 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
         vm.runInNewContext(source, context, {timeout: 1000});
     });
     assert.equal(done, 1);
-    assert.ok(!logs.join('').includes(account.token));
+    for (const value of [account.token, account.devicesn, userId, id]) {
+        assert.ok(!logs.concat(notifications).join('').includes(value));
+    }
     assert.ok(calls.every(c => c.url.origin === 'https://app.geely.com'));
     return {calls, paths: calls.map(c => c.url.pathname), log: logs.join('\n'), peak, notifications};
 }
@@ -65,11 +64,37 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
 test('请求头采集不需要请求体，保留 19 位用户 ID 和版本号', async () => {
     const db = {};
     const headers = {deviceSN: account.devicesn, Token: account.token, GL_USER_ID: userId, AppVersion: '4.3.2'};
-    const {calls} = await run([], {db, request: {method: 'POST', headers}});
+    const {calls, log} = await run([], {db, request: {method: 'POST', headers}});
+    assert.match(log, /采集登录信息开始.*已获取 Token.*采集登录信息结束/s);
     assert.equal(calls.length, 0);
     assert.deepEqual(JSON.parse(db.geely_val), {...account, appVersion: '4.3.2'});
     const task = await run([page(false)], {db});
     assert.equal(task.calls[0].headers.appVersion, '4.3.2');
+});
+
+test('QX 在每个请求发出前打印操作，响应后记录状态和耗时，通知保留摘要', async () => {
+    const db = storage();
+    const {calls, log, notifications} = await run([page(true), ok, ok, ok], {db});
+    assert.match(log, /签到任务开始.*第 1 条.*已点赞.*取消点赞.*重新点赞成功.*签到任务结束.*\d+ ms/s);
+    const steps = ['查询我的动态', '取消点赞', '点赞', '签到', '累计签到', '能量体'];
+    assert.equal(calls.length, steps.length);
+    for (const [i, action] of steps.entries()) {
+        assert.ok(calls[i].logAtStart?.includes(action + '开始'));
+        assert.ok(log.includes(action + '返回 HTTP 200，code=success'));
+    }
+    assert.equal(notifications.length, 1);
+    assert.doesNotMatch(notifications[0], /HTTP|ms|任务开始/);
+    const repeated = await run([], {db});
+    assert.match(repeated.log, /今日已签到/);
+    assert.equal(repeated.calls.length, 0);
+});
+
+test('接口错误和统计超时可定位，服务端回显的账号字段被隐藏', async () => {
+    const {log} = await run([page(false), {code:'fail', message:'操作失败 ' + [account.token, account.devicesn, userId, id].join(' ')}]);
+    assert.match(log, /点赞返回 HTTP 200，code=fail.*操作失败/s);
+    const partial = await run([page(false), ok, ok, new Error('timeout'), {...ok, data:{total: '7'}}]);
+    assert.match(partial.log, /累计签到网络异常或超时/);
+    assert.match(partial.log, /能量体：7/);
 });
 
 test('冷启动无外部依赖，先点赞后签到，统计并发且按北京时间跨月', async () => {

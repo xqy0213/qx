@@ -20,6 +20,23 @@ const accountKey = 'geely_val';
 const isQX = typeof $prefs !== 'undefined';
 const isNode = !isQX && typeof module !== 'undefined' && !!module.exports;
 const messages = [];
+const startedAt = Date.now();
+const privateValues = [];
+
+// 只记录业务节点，不输出请求头、请求体或原始响应。接口提示也可能回显账号信息。
+function log(message, includeInNotice = false) {
+    let text = String(message);
+    for (const value of privateValues) {
+        if (value) text = text.split(String(value)).join('[隐藏]');
+    }
+    text = text.replace(/\d{15,}/g, '[隐藏]').replace(/[\r\n]+/g, ' ').slice(0, 240);
+    console.log(`[${title} +${Date.now() - startedAt} ms] ${text}`);
+    if (includeInNotice) messages.push(text);
+}
+
+function report(message) {
+    log(message, true);
+}
 
 function read(key) {
     let value;
@@ -49,7 +66,8 @@ function save(key, data) {
 }
 
 function capture() {
-    if ($request.method === 'OPTIONS') return;
+    if ($request.method === 'OPTIONS') return log('跳过 OPTIONS 请求');
+    log(/\/my\//.test($request.url || '') ? '命中「我的」重写' : '命中「我的动态」重写');
     const headers = {};
     for (const name of Object.keys($request.headers || {})) {
         headers[name.toLowerCase()] = $request.headers[name];
@@ -65,14 +83,16 @@ function capture() {
         throw new Error('登录信息保存失败');
     }
     // 每次命中都反馈采集结果，避免重复写入或在通知中显示实际凭据。
-    messages.push(unchanged ? '已获取 Token，登录信息未变化' : '已获取 Token，登录信息已保存');
+    report(unchanged ? '已获取 Token，登录信息未变化' : '已获取 Token，登录信息已保存');
     if (typeof userId !== 'string' || !/^\d+$/.test(userId)) {
-        messages.push('缺少用户 ID，请打开「我的动态」下拉刷新一次');
+        report('缺少用户 ID，请打开「我的动态」下拉刷新一次');
     }
 }
 
 // QX 直接使用内置网络接口和超时。Node 使用原生 fetch，无需安装依赖。
 async function request(options, action) {
+    const start = Date.now();
+    log(action + '开始 ' + options.method);
     let response;
     try {
         if (isQX) response = await $task.fetch(options);
@@ -86,13 +106,18 @@ async function request(options, action) {
                     err ? reject(err) : resolve({statusCode: res.status, body}));
             });
         }
-    } catch { throw new Error(action + '网络异常或超时'); }
-    if (response.statusCode >= 400) throw new Error(action + '失败，HTTP ' + response.statusCode);
+    } catch { throw new Error(`${action}网络异常或超时，耗时 ${Date.now() - start} ms`); }
+    const status = `${action}返回 HTTP ${response.statusCode}，`;
+    const elapsed = `耗时 ${Date.now() - start} ms`;
+    if (response.statusCode >= 400) throw new Error(status + elapsed);
     try {
         const result = JSON.parse(response.body);
-        if (result?.code != null) return result;
+        if (result?.code != null) {
+            log(`${status}code=${result.code}，${elapsed}`);
+            return result;
+        }
     } catch {}
-    throw new Error(action + '未收到有效响应');
+    throw new Error(status + '响应格式异常，' + elapsed);
 }
 
 function createApi({token, devicesn, appVersion = '4.0.0'}) {
@@ -132,6 +157,7 @@ async function randomPost(api, userId) {
         const result = await api.call('查询我的动态', '/api/v2/topicContent/queryMy',
             {pageSize, contentType: 1, userId, pageNum});
         requireSuccess(result, '查询我的动态');
+        log(`动态第 ${pageNum} 页，共 ${result.data?.total ?? '未知'} 条，本页 ${result.data?.list?.length ?? 0} 条`);
         return result.data;
     }
     const first = await queryPage(1);
@@ -143,16 +169,19 @@ async function randomPost(api, userId) {
     if (typeof post?.id !== 'string' || !/^\d+$/.test(post.id) || typeof post.likeFlag !== 'boolean') {
         throw new Error('无法确认动态 ID 或点赞状态，本次未签到');
     }
+    log(`随机选中第 ${index + 1} 条动态，${post.likeFlag ? '已点赞，先取消再点赞' : '未点赞'}`);
     return post;
 }
 
 async function likeBeforeSign(api, userId, key, state, today) {
     if (state.day === today) {
-        messages.push('点赞：今日已完成');
+        report('点赞：今日已完成');
         return;
     }
     const pending = state.pendingDay === today && typeof state.pending === 'string' && /^\d+$/.test(state.pending);
+    if (pending) log('发现待补赞记录，跳过抽取和取消，直接补赞');
     const post = pending ? {id: state.pending, likeFlag: false} : await randomPost(api, userId);
+    privateValues.push(post.id);
     // flag 是点击前的状态，必须是字符串。取消和重新点赞严格串行。
     async function changeLike(liked) {
         const action = liked ? '取消点赞' : '点赞';
@@ -162,15 +191,16 @@ async function likeBeforeSign(api, userId, key, state, today) {
     }
     if (post.likeFlag) {
         await changeLike(true);
-        if (!save(key, {pending: post.id, pendingDay: today})) messages.push('无法记录待补赞的动态');
+        if (!save(key, {pending: post.id, pendingDay: today})) report('无法记录待补赞的动态');
     }
     await changeLike(false);
-    if (!save(key, {day: today})) messages.push('无法保存点赞记录');
-    messages.push(post.likeFlag || pending ? '重新点赞成功' : '点赞成功');
+    if (!save(key, {day: today})) report('无法保存点赞记录');
+    report(post.likeFlag || pending ? '重新点赞成功' : '点赞成功');
 }
 
 async function main() {
     const account = read(accountKey);
+    privateValues.push(account.token, account.devicesn, account.userId);
     if (!account.token || !account.devicesn) throw new Error('请重新获取登录信息');
     const {userId} = account;
     if (typeof userId !== 'string' || !/^\d+$/.test(userId)) {
@@ -179,28 +209,33 @@ async function main() {
 
     const date = new Date(Date.now() + 8 * 3600000);
     const today = date.toISOString().slice(0, 10);
+    log(`登录信息完整，北京日期 ${today}，App 版本 ${account.appVersion || '4.0.0'}`);
     const key = 'geely_like_' + userId;
     const state = read(key);
     if (state.signedDay === today) {
-        messages.push('今日已签到，无需重复操作');
+        report('今日已签到，无需重复操作');
         return;
     }
     const api = createApi(account);
     await likeBeforeSign(api, userId, key, state, today);
     const result = await api.signed('签到', '/api/v1/userSign/sign/risk');
-    messages.push('签到：' + (result.message || result.code));
+    report('签到：' + (result.message || result.code));
     if (result.code !== 'success' && !/^(您|您今日|今日|今天)?已签到/.test(result.message || '')) return;
-    if (!save(key, {day: today, signedDay: today})) messages.push('无法保存签到记录');
+    if (!save(key, {day: today, signedDay: today})) report('无法保存签到记录');
 
     // 两项统计互不依赖，单项超时不影响另一项或签到结果。
+    function statError(error) {
+        log(error.message);
+        return null;
+    }
     const [days, energy] = await Promise.all([
         api.call('累计签到', '/api/v1/userSign/getSignMsg', {
             year: String(date.getUTCFullYear()), month: String(date.getUTCMonth() + 1)
-        }, {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148/ios/geelyApp'}).catch(() => null),
-        api.call('能量体', '/api/v1/growthSystem/energyBody/summary').catch(() => null)
+        }, {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148/ios/geelyApp'}).catch(statError),
+        api.call('能量体', '/api/v1/growthSystem/energyBody/summary').catch(statError)
     ]);
-    if (days?.code === 'success' && days.data?.continuousSignDay != null) messages.push('累计签到：' + days.data.continuousSignDay + '天');
-    if (energy?.code === 'success' && energy.data?.total != null) messages.push('能量体：' + Number(energy.data.total));
+    if (days?.code === 'success' && days.data?.continuousSignDay != null) report('累计签到：' + days.data.continuousSignDay + '天');
+    if (energy?.code === 'success' && energy.data?.total != null) report('能量体：' + Number(energy.data.total));
 }
 
 // 仅处理上述协议的 ASCII 字段。按 MD5 标准分块，免下载和执行外部脚本。
@@ -242,7 +277,6 @@ async function notify() {
     const text = messages.join('\n');
     if (isQX) return $notify(title, '', text);
     if (!isNode) return $notification.post(title, '', text);
-    console.log(title + '\n' + text);
     for (const file of ['./sendNotify', './utils/sendNotify']) {
         let sender;
         try { sender = require(file); } catch { continue; }
@@ -252,13 +286,19 @@ async function notify() {
 }
 
 (async () => {
+    const capturing = typeof $request !== 'undefined';
+    const task = capturing ? '采集登录信息' : '签到任务';
+    log(task + '开始');
     try {
-        if (typeof $request !== 'undefined') capture();
+        if (capturing) capture();
         else await main();
     } catch (e) {
-        messages.push(e.message || '签到任务异常');
+        report(e.message || '签到任务异常');
         if (isNode) process.exitCode = 1;
     }
     try { await notify(); }
-    finally { if (!isNode) $done({}); }
+    finally {
+        log(`${task}结束，总耗时 ${Date.now() - startedAt} ms`);
+        if (!isNode) $done({});
+    }
 })();
