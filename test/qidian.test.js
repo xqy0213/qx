@@ -35,6 +35,20 @@ const observe = (db,response,time=day,headers=request.headers)=>run([],{
     db,req:{method:'POST',url:rewardUrl,headers},response,time
 });
 const refresh = (db,response)=>run([],{db,req:{...request,url:pageUrl},response});
+const clickUrl = 'https://path.book.qq.com/qreport?guid=12345&action=click&pageid=newrewardpage&p5=daily&p6=video';
+const adUrl = 'https://ii.gdt.qq.com/gdt_inner_view?ext=m.qidian.QDReaderAppStore';
+const click = (db,time=day,url=clickUrl)=>run([],{db,time,req:{method:'POST',url},response:'OK'});
+const ad = (db,time=day,ret=102006,url=adUrl)=>run([],{db,time,req:{method:'GET',url},
+    response:{ret:0,data:{slot:ret ? {ret} : {ret:0,list:[{}]}}}});
+function withExtra(count=9,process=0,received=0) {
+    const response=page(count);
+    for(const task of response.Data.DailyBenefitModule.TaskList) task.TaskRawId='daily';
+    response.Data.VideoRewardTab.TaskList=[
+        {TaskRawId:'extra',Title:'完成3个广告任务得奖励',Desc:'+10点章节卡',Process:process,Total:3,IsFinished:0,IsReceived:received},
+        {TaskRawId:'outfit',Title:'做任务得白泽宇航员装扮',Process:0,Total:1,IsFinished:0,IsReceived:0}
+    ];
+    return response;
+}
 async function run(replies, {db=account(), req, response=week(true),time=day}={}) {
     const calls=[], logs=[], notices=[];
     let done=0;
@@ -58,6 +72,7 @@ async function run(replies, {db=account(), req, response=week(true),time=day}={}
         context.$response={statusCode:200,body:JSON.stringify(response),headers:{Date:new Date(time).toUTCString()}};
     }
     await vm.runInNewContext(script,context);
+    if (req) assert.equal(calls.length,0);
     assert.equal(done,1);
     const output=logs.concat(notices).join('\n');
     assert.doesNotMatch(output,/TEST_PRIVATE|12345|temporary|private-error/);
@@ -211,12 +226,84 @@ test('福利查询失败或数据不一致仍保留签到结果，不重试或�
     }
 });
 
-test('README 与起点脚本配置一致，仅匹配查询和奖励结果，不拦截签到',()=>{
+test('额外任务单独跟踪，多次累计中空奖励不算到账，领取后不依赖 IsFinished',async()=>{
+    const db=account();
+    await refresh(db,withExtra());
+    await observe(db,reward());
+    const partial=(await refresh(db,withExtra(9,1))).notice;
+    assert.match(partial,/完成3个广告任务得奖励.*1\/3/);
+    assert.doesNotMatch(partial,/10点章节卡|全部完成/);
+    assert.equal((await refresh(db,withExtra(9,1))).notice,'');
+    assert.match((await refresh(db,withExtra(9,3))).notice,/3\/3.*待领取/);
+    await observe(db,reward('10点章节卡'),day+30000);
+    const claimed=(await refresh(db,withExtra(9,3,1))).notice;
+    assert.match(claimed,/3\/3.*已领取/);
+    assert.match(claimed,/额外任务剩余：1 个/);
+    assert.match(claimed,/10点章节卡 × 1/);
+    assert.doesNotMatch(claimed,/全部完成/);
+    const broken=withExtra(9,3,1);
+    broken.Data.VideoRewardTab.TaskList[0].Process=null;
+    const summary=(await run([week(true),broken],{db})).notice;
+    assert.match(summary,/激励任务：9\/9/);
+    assert.match(summary,/额外任务.*未获取/);
+});
+
+test('实际奖励按数量、积分和点币汇总，保留券面额，兼容原有记录',async()=>{
+    const db=account();
+    db.qidian_welfare=JSON.stringify({date:'20261222',guid:'12345',events:[{id:'old',names:['10点章节卡','+5积分']}]});
+    await observe(db,reward('10点章节卡 ×2','+2点币','+10积分','满10点-3点订阅券'));
+    await observe(db,reward('+3点币','10点章节卡'));
+    const {notice}=await run([week(true),page(9)],{db});
+    assert.match(notice,/10点章节卡 × 4/);
+    assert.match(notice,/满10点-3点订阅券 × 1/);
+    assert.match(notice,/点币 \+5/);
+    assert.match(notice,/积分 \+15/);
+    assert.match(notice,/今日记录的奖励（3 笔）/);
+    assert.doesNotMatch(notice,/疑似直领|广告匹配/);
+});
+
+test('可选监听只关联本账号的福利点击和起点广告响应，重复未匹配及结算只记一次',async()=>{
+    const db=account();
+    await refresh(db,withExtra(7));
+    assert.match((await click(db)).output,/每日激励/);
+    await ad(db);
+    await ad(db);
+    await observe(db,reward('+2点币'),day+1000);
+    await observe(db,reward('+2点币'),day+1000);
+    const {notice}=await refresh(db,withExtra(8));
+    assert.match(notice,/疑似直领 1 次/);
+    await click(db,day+10000);
+    await ad(db,day+11000,0);
+    await observe(db,reward('10点章节卡 ×2'),day+26000);
+    const final=(await refresh(db,withExtra(9))).notice;
+    assert.match(final,/广告匹配 1 次/);
+    assert.match(final,/疑似直领 1 次/);
+    assert.match((await click(db,day+30000,clickUrl.replace('daily','extra'))).output,/完成3个广告任务得奖励/);
+    assert.doesNotMatch(db.qidian_welfare,/https:|qreport|gdt_inner_view|QDReaderAppStore|TEST_PRIVATE/);
+});
+
+test('缺失事件、其他页面或账号、非起点广告、过期和匹配结果冲突均不推断直领',async()=>{
+    for(const [url,scenario] of [[null], [clickUrl.replace('12345','54321')], [clickUrl.replace('click','impression')],
+        [clickUrl.replace('daily','other')], [clickUrl,'late'],[clickUrl,'other'],[clickUrl,'mixed'],[clickUrl,'empty']]) {
+        const db=account();
+        await refresh(db,withExtra(7));
+        if(url) await click(db,day,url);
+        if(scenario==='mixed') await ad(db,day,0);
+        await ad(db,day,102006,scenario==='other'?adUrl.replace('QDReaderAppStore','other'):adUrl);
+        if(scenario==='empty') await observe(db,reward());
+        await observe(db,reward('+2点币'),day+(scenario==='late'?60000:1000));
+        const {notice}=await refresh(db,withExtra(8));
+        assert.doesNotMatch(notice,/疑似直领/);
+        assert.match(notice,/点币 \+2/);
+    }
+});
+
+test('README 与起点脚本配置一致，包含可选诊断，不拦截签到',()=>{
     const readme=fs.readFileSync(require.resolve('../README.md'),'utf8');
     const config=readme.match(/```ini\r?\n[\s\S]*?```/g)?.find(block=>block.includes('qidian.js'));
     assert.ok(config);
     const rules=config.split(/\r?\n/).filter(line=>line.includes('qidian.js'));
-    assert.equal(rules.length,4);
+    assert.equal(rules.length,6);
     assert.ok(rules.every(rule=>script.includes(rule)));
     const regex=new RegExp(rules[0].split(' ')[0]);
     assert.ok(regex.test(statusUrl));
@@ -225,6 +312,8 @@ test('README 与起点脚本配置一致，仅匹配查询和奖励结果，不�
     assert.ok(!regex.test(statusUrl.replace('h5.if.qidian.com','example.com')));
     assert.ok(new RegExp(rules[1].split(' ')[0]).test(pageUrl));
     assert.ok(new RegExp(rules[2].split(' ')[0]).test(rewardUrl));
-    assert.match(rules[3],/^13 0 \* \* \* .*qidian\.js, tag=起点读书每日福利, enabled=true$/);
-    assert.match(config,/^hostname = h5\.if\.qidian\.com, magev6\.if\.qidian\.com\r?$/m);
+    assert.ok(new RegExp(rules[3].split(' ')[0]).test(clickUrl));
+    assert.ok(new RegExp(rules[4].split(' ')[0]).test(adUrl));
+    assert.match(rules[5],/^13 0 \* \* \* .*qidian\.js, tag=起点读书每日福利, enabled=true$/);
+    assert.match(config,/^hostname = h5\.if\.qidian\.com, magev6\.if\.qidian\.com, path\.book\.qq\.com, ii\.gdt\.qq\.com\r?$/m);
 });

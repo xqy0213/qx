@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | [吉利汽车](#吉利汽车) | 每天 00:03 | QX 远程重写和远程任务，也支持 Node.js 18+ | 点赞、签到、发布用车话题、评论自己的历史动态 |
 | [PTTime](#pttime) | 每天 00:08 | QX 远程重写和远程任务 | 当日签到，自动用补签卡补齐前 6 天的漏签 |
-| [起点读书](#起点读书) | 每天 00:13 | QX 远程重写和远程任务 | 当日签到，汇总激励任务进度、实际奖励、本周收益和积分 |
+| [起点读书](#起点读书) | 每天 00:13 | QX 远程重写和远程任务 | 当日签到，分别跟踪每日和额外任务，汇总实际奖励、本周收益和积分 |
 
 > **手动运行也会执行真实操作。** 吉利默认每天公开发布一条动态和一条评论。只需要签到时，请先[关闭社区任务](#吉利社区任务)。PTTime 每补一天消耗 1 张补签卡，一次运行最多消耗 6 张。即使今天已签，仍会检查补签。
 
@@ -98,17 +98,22 @@ hostname = m.pttime.org
 
 重写和定时任务都从 GitHub 加载 [qidian.js](qidian.js)。将以下配置合并到 QX。
 
+**已有配置可以继续用。** 原来的三条规则支持签到、每日和额外任务进度、奖励明细。需要识别疑似直领时，再增加下面标为可选的两条规则和对应的 `path.book.qq.com`、`ii.gdt.qq.com` 两个 MITM 域名。不使用该功能时可同时省略这两条规则和两个域名。
+
 ```ini
 [rewrite_local]
 ^https:\/\/h5\.if\.qidian\.com\/argus\/api\/v3\/checkin\/getcurrentweekcheckininfo(?:\?.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js
 ^https:\/\/h5\.if\.qidian\.com\/argus\/api\/v2\/video\/adv\/mainPage(?:\?.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js
 ^https:\/\/magev6\.if\.qidian\.com\/argus\/api\/v1\/video\/adv\/finishWatch(?:\?.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js
+# 可选：以下两条仅用于区分广告匹配和疑似直领
+^https:\/\/path\.book\.qq\.com\/qreport\?.*pageid=newrewardpage(?:&.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js
+^https:\/\/ii\.gdt\.qq\.com\/gdt_inner_view\?.*m\.qidian\.QDReaderAppStore.*$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js
 
 [task_local]
 13 0 * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js, tag=起点读书每日福利, enabled=true
 
 [mitm]
-hostname = h5.if.qidian.com, magev6.if.qidian.com
+hostname = h5.if.qidian.com, magev6.if.qidian.com, path.book.qq.com, ii.gdt.qq.com
 ```
 
 登录起点读书 App，打开「福利中心」并刷新。首次出现「已更新登录信息」后，可手动运行一次任务检查结果。QX 将当前账号的 Cookie、浏览器标识和配套 App 请求头保存在本机 `qidian_val`，切换账号后请重新刷新。
@@ -117,9 +122,13 @@ hostname = h5.if.qidian.com, magev6.if.qidian.com
 
 **查看每日福利**
 
-- 签到确认后，定时或手动运行都会查询福利中心，显示激励任务完成数、剩余数、本周收益、本周积分收益和可用积分。福利查询失败时仍显示已确认的签到结果。
-- 在 App 内正常完成激励广告，返回福利中心。QX 读取成功结算响应，等福利中心刷新后推送汇总。进度不变且没有新奖励时，重复刷新不会重复推送。脚本不会代看广告或提交观看记录。
-- 本机 `qidian_welfare` 按当前账号和北京时间当天记录奖励。同名奖励合并计数，积分相加。启用前或重写未捕获的奖励无法补录，任务进度和本周收益仍以福利中心为准。
+- 签到确认后，定时或手动运行都会查询福利中心。每日任务按已完成项计数，额外任务逐项显示进度和领取状态。例如每日任务已达 9/9，额外任务仍可能处于 1/3。福利查询失败时保留已确认的签到结果。
+- 在 App 内完成任务并返回福利中心。每日进度、额外任务进度或领取状态变化，或收到新奖励时，脚本会在福利页刷新后推送汇总。累计任务中途可能只增加进度，奖励列表为空时不记账。
+- 本机 `qidian_welfare` 只保留当前账号、北京时间当天的记录。同名奖励按数量合并，例如一张加上「10点章节卡 ×2」共计三张。积分和点币分别累加，订阅券保留原面额及名称。启用前或漏掉的结算无法补录，本周收益和可用积分以福利中心为准。
+
+**可选的领奖方式识别**
+
+仅在起点 App 中点击福利任务后，监听规则才会将点击与随后匹配广告的结果关联。只有成功结算且有奖励明细的记录才参与分类。同一次点击即使收到多次未匹配响应，也只计一笔领奖。未匹配到广告且紧接着发奖时标记「疑似直领」，这是根据抓包推断的结果。无法关联时仍统计实际奖励。脚本不拦截或修改广告内容，不主动发送点击和观看完成请求。
 
 ## 常见问题
 
