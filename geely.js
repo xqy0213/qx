@@ -1,6 +1,6 @@
 /*
 吉利汽车签到 · Quantumult X / Node.js 18+
-重写从 GitHub 加载，定时任务使用 Quantumult X/Scripts 中的 geely.js。合并配置时保留其他 hostname。
+QX 重写和定时任务都从 GitHub 加载，无需下载本地副本。合并配置时保留其他 hostname。
 启用重写后进入吉利汽车「我的」，若提示缺少用户 ID，再刷新「我的动态」。
 青龙环境变量 geely_val={"token":"登录令牌","devicesn":"设备号","userId":"字符串ID","appVersion":"4.0.0"}
 版本号可选，QX 从请求头自动更新。每天按北京时间记录进度。
@@ -10,7 +10,7 @@
 ^https:\/\/(?:api-gw-toc|app)\.geely\.com\/api\/v2\/topicContent\/queryMy(?:\?.*)?$ url script-request-header https://raw.githubusercontent.com/xqy0213/qx/master/geely.js
 
 [task_local]
-3 0 * * * geely.js, tag=吉利汽车签到, enabled=true
+3 0 * * * https://raw.githubusercontent.com/xqy0213/qx/master/geely.js, tag=吉利汽车签到, enabled=true
 
 [mitm]
 hostname = app.geely.com, api-gw-toc.geely.com

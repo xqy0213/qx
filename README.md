@@ -4,7 +4,7 @@
 
 | 脚本 | 默认执行时间 | 运行方式 | 会执行的操作 |
 | --- | --- | --- | --- |
-| [吉利汽车](#吉利汽车) | 每天 00:03 | QX 远程重写、本地任务，也支持 Node.js 18+ | 随机点赞一条自己的动态，成功后签到 |
+| [吉利汽车](#吉利汽车) | 每天 00:03 | QX 远程重写和远程任务，也支持 Node.js 18+ | 随机点赞一条自己的动态，成功后签到 |
 | [PTTime](#pttime) | 每天 00:08 | QX 远程重写和远程任务 | 当日签到，自动用补签卡补齐前 6 天的漏签 |
 
 > **手动运行也会执行真实操作。** 吉利抽到已赞动态时会先取消再重新点赞。PTTime 每补一天消耗 1 张补签卡，一次运行最多消耗 6 张。即使今天已签，仍会检查补签。
@@ -17,7 +17,7 @@
 
 ## 吉利汽车
 
-下载 [geely.js](https://raw.githubusercontent.com/xqy0213/qx/master/geely.js)，以同名文件保存到「我的 iPhone」或 iCloud 云盘下的 `Quantumult X/Scripts/`。重写从 GitHub 加载，**定时任务使用本地文件**，升级时记得替换本地副本。
+[geely.js](geely.js) 的重写和定时任务都从 GitHub 加载，无需下载本地副本。如果之前使用本地任务，只需替换 `[task_local]` 中的吉利汽车签到任务，保留原有重写和登录信息。
 
 ```ini
 [rewrite_local]
@@ -25,7 +25,7 @@
 ^https:\/\/(?:api-gw-toc|app)\.geely\.com\/api\/v2\/topicContent\/queryMy(?:\?.*)?$ url script-request-header https://raw.githubusercontent.com/xqy0213/qx/master/geely.js
 
 [task_local]
-3 0 * * * geely.js, tag=吉利汽车签到, enabled=true
+3 0 * * * https://raw.githubusercontent.com/xqy0213/qx/master/geely.js, tag=吉利汽车签到, enabled=true
 
 [mitm]
 hostname = app.geely.com, api-gw-toc.geely.com
@@ -75,7 +75,7 @@ hostname = m.pttime.org
 | 现象 | 排查方法 |
 | --- | --- |
 | 打开页面没有提示 | 检查重写和 MITM 是否启用、对应域名是否已合并。刷新目标页面后查看重写日志。PTTime 登录信息未变化时只写日志。 |
-| 吉利提示找不到脚本或没有新版日志 | 检查 `Quantumult X/Scripts/geely.js` 是否存在且为最新版。只更新远程重写不会更新本地定时任务。 |
+| 吉利或 PTTime 无法加载远程脚本 | 检查任务是否使用上面的完整 URL，并在设备浏览器中打开该 URL，确认能看到脚本源码。 |
 | PTTime 提示登录失效或没有返回 JSON | 在浏览器重新登录并刷新签到页，确认页面正常后再运行。 |
 | PTTime 仍有漏签 | 查看日志中的剩余卡数和站点是否允许补签。超出近 7 天范围的日期不会补签。 |
 
