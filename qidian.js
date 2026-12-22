@@ -13,6 +13,9 @@
 
 [task_local]
 13 0 * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js, tag=起点读书每日福利, enabled=true
+# 可选：每日一次剩余任务提醒、结算后缺少页面刷新时复查
+0 20 * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js#mode=remind, tag=起点福利提醒, enabled=true
+0,5,10,15,20,25,30,35,40,45,50,55 * * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js#mode=review, tag=起点奖励复查, enabled=true
 
 [mitm]
 hostname = h5.if.qidian.com, magev6.if.qidian.com, path.book.qq.com, ii.gdt.qq.com
@@ -29,6 +32,10 @@ const rewardUrl = 'https://magev6.if.qidian.com/argus/api/v1/video/adv/finishWat
 const clickUrl = 'https://path.book.qq.com/qreport';
 const adUrl = 'https://ii.gdt.qq.com/gdt_inner_view';
 const started = Date.now();
+const settings = typeof $environment === 'undefined' ? {} : $environment.variables || {};
+const openUrl = settings.open === 'shortcut'
+    ? 'shortcuts://run-shortcut?name=' + encodeURIComponent('打开起点福利')
+    : 'QDReader://h5.if.qidian.com/new/welfareCenter/?_viewmode=0&_smode=1';
 const loginHint = '请登录起点读书 App 并刷新福利中心';
 const verifyHint = '需要客户端验证，请在起点读书 App 内完成签到';
 
@@ -209,11 +216,12 @@ function captureReward() {
         if (!Array.isArray(list)) return log('未收到奖励明细');
         const names = list.map(r => r?.Desc).filter(s => typeof s === 'string' && s.trim())
             .map(s => s.trim().replace(/[\r\n]+/g, ' ').slice(0, 80));
-        if (!names.length) return log('本次结算无奖励明细，等待福利页更新累计进度');
         // HTTP Date 只有秒级精度，同秒不同奖励分别计入。
         if (record.events.some(e => e.id === id && JSON.stringify(e.names) === JSON.stringify(names))) {
             return log('忽略重复结算响应');
         }
+        record.reviewAt = time;
+        if (!names.length) return log('本次结算无奖励明细，等待福利页更新累计进度');
         record.events.push({id, names, source});
         record.pending = true;
         log('收到奖励：' + names.join('、') + '，等待福利中心刷新进度');
@@ -261,13 +269,37 @@ function extraTasks(tasks) {
     }
     return tasks.map((t,i) => ({
         id:t.TaskRawId,
+        preview:typeof t.Desc === 'string' ? t.Desc.trim().replace(/^\+/, '').slice(0,40) : '',
         title:typeof t.Title === 'string' && t.Title.trim() ? t.Title.trim().slice(0,40) : '任务 ' + (i + 1),
         progress:t.Process + '/' + t.Total,
         status:t.IsReceived ? '已领取' : t.Process === t.Total ? '待领取' : '进行中'
     }));
 }
 
-function welfare(data, guid, checkin, expectedDate) {
+// 预告只用于提醒。惊喜礼包不使用 RewardDesc 猜测金额。
+function reminder(record, tasks, progress, extra) {
+    if (record.reminded) return log('今日已经提醒过');
+    const lines = [];
+    tasks.forEach((task,i) => {
+        if (task.IsFinished === 1) return;
+        const name = typeof task.Desc === 'string' ? task.Desc.trim().slice(0,40) : '';
+        lines.push('第' + (i + 1) + '项 · ' + (name || '奖励待揭晓'));
+    });
+    const remaining = lines.length;
+    for (const task of extra || []) {
+        if (task.status === '已领取') continue;
+        lines.push(task.title + ' ' + task.progress + ' ' + task.status +
+            (task.preview ? ' · ' + task.preview : ''));
+    }
+    if (!lines.length) return log(extra ? '没有待办福利，跳过提醒' : '无法核实额外任务，跳过提醒');
+    record.reminded = true;
+    saveRecord(record);
+    const summary = '每日激励 ' + progress + '，还剩 ' + remaining + ' 项' +
+        (extra ? '，额外任务剩余 ' + (lines.length - remaining) + ' 项' : '，额外任务未获取');
+    return [summary, '轻点通知打开起点', '🎯 奖励预告（未到账）', ...lines].join('\n');
+}
+
+function welfare(data, guid, checkin, expectedDate, remind = false) {
     if (!guid || data?.Guid !== guid) throw new Error('福利账号不一致，请刷新福利中心');
     const time = data.VideoRewardTab?.CurrentTime;
     const date = Number.isFinite(time) ? dateInChina(time) : expectedDate || dateInChina(started);
@@ -282,6 +314,8 @@ function welfare(data, guid, checkin, expectedDate) {
     const progress = finished + '/' + tasks.length;
     log('激励任务 ' + progress + '，剩余 ' + remaining + ' 个');
     const extra = extraTasks(data.VideoRewardTab?.TaskList);
+    const record = dailyRecord(guid, date);
+    if (remind) return reminder(record, tasks, progress, extra);
     const extraLines = [];
     if (!extra) {
         log('额外任务数据不完整');
@@ -295,7 +329,6 @@ function welfare(data, guid, checkin, expectedDate) {
         }
         extraLines.push('额外任务剩余：' + extra.filter(t => t.status !== '已领取').length + ' 个');
     }
-    const record = dailyRecord(guid, date);
     const extraProgress = extraLines.join('\n');
     const changed = record.pending || (record.progress && record.progress !== progress) ||
         (record.extraProgress != null && record.extraProgress !== extraProgress);
@@ -307,6 +340,7 @@ function welfare(data, guid, checkin, expectedDate) {
         if (id) record.targets.push({id,title});
     }
     record.pending = false;
+    delete record.reviewAt;
     if (checkin) record.checkin = checkin;
     saveRecord(record);
     if (!checkin && !changed) return;
@@ -392,15 +426,45 @@ async function checkinToday(auth) {
     throw new Error('签到结果未确认，请在福利中心核实，未自动重试');
 }
 
-async function main() {
+// 定时复查只读本机标记。App 已刷新、日期变更或会话切换时不联网。
+async function review(auth, guid, date) {
+    const record = dailyRecord(guid, date);
+    const age = started - record.reviewAt;
+    if (!Number.isFinite(age) || age < 5000 || age > 15 * 60000) return;
+    let data, error;
+    try {
+        data = await request(auth, pageUrl);
+    } catch (err) {
+        error = err;
+    }
+    // 请求过程中 App 可能已刷新、切换账号，或产生新的结算。
+    const latest = dailyRecord(guid, date);
+    if (latest.reviewAt !== record.reviewAt) return log('福利记录已更新，忽略旧复查结果');
+    delete latest.reviewAt;
+    saveRecord(latest);
+    if (error) throw error;
+    log('结算后 ' + Math.round(age/1000) + ' 秒复查福利');
+    return welfare(data, guid, undefined, date);
+}
+
+async function main(mode) {
     const session = readPref(key);
     const cookie = sessionCookie(session?.cookie);
+    if (mode === 'review' && (!cookie || !session.ua)) return;
     if (!cookie || !session.ua) throw new Error(loginHint);
     const auth = {cookie, ua:session.ua, app:appHeaders(session.app)};
+    const guid = accountId(cookie);
+    const date = dateInChina(started);
+    if (mode === 'review') return review(auth, guid, date);
+    if (mode === 'remind') {
+        if (dailyRecord(guid, date).reminded) return log('今日已经提醒过');
+        return welfare(await request(auth, pageUrl), guid, undefined, date, true);
+    }
+    if (mode !== 'daily') throw new Error('未知任务模式，请检查起点任务配置');
     const {label, item} = await checkinToday(auth);
     const checkin = summary(label, item);
     try {
-        return welfare(await request(auth, pageUrl), accountId(cookie), checkin, String(item.CheckInDate));
+        return welfare(await request(auth, pageUrl), guid, checkin, String(item.CheckInDate));
     } catch (err) {
         return checkin + '\n福利查询失败，' + err.message;
     }
@@ -408,17 +472,20 @@ async function main() {
 
 (async () => {
     const rewrite = typeof $request !== 'undefined';
-    log(rewrite ? '读取福利中心响应' : '签到任务开始');
+    const mode = rewrite ? 'capture' : settings.mode || 'daily';
+    log(rewrite ? '读取福利中心响应' : mode === 'review' ? '检查待复查记录' :
+        mode === 'remind' ? '检查剩余福利' : '签到任务开始');
     let message;
     try {
-        message = rewrite ? capture() : await main();
+        message = rewrite ? capture() : await main(mode);
     } catch (err) {
-        message = err.message || '执行异常';
+        if (mode === 'review') log('复查失败，等待 App 刷新：' + err.message);
+        else message = err.message || '执行异常';
     }
     try {
         if (message) {
             log(message);
-            $notify(title, '', message);
+            $notify(mode === 'remind' ? '📚 起点福利提醒' : title, '', message, {'open-url':openUrl});
         }
     } finally {
         log('任务结束');

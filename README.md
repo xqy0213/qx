@@ -111,6 +111,9 @@ hostname = m.pttime.org
 
 [task_local]
 13 0 * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js, tag=起点读书每日福利, enabled=true
+# 可选：每日一次剩余任务提醒、结算后缺少页面刷新时复查
+0 20 * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js#mode=remind, tag=起点福利提醒, enabled=true
+0,5,10,15,20,25,30,35,40,45,50,55 * * * * https://raw.githubusercontent.com/xqy0213/qx/master/qidian.js#mode=review, tag=起点奖励复查, enabled=true
 
 [mitm]
 hostname = h5.if.qidian.com, magev6.if.qidian.com, path.book.qq.com, ii.gdt.qq.com
@@ -119,6 +122,15 @@ hostname = h5.if.qidian.com, magev6.if.qidian.com, path.book.qq.com, ii.gdt.qq.c
 登录起点读书 App，打开「福利中心」并刷新。首次出现「已更新登录信息」后，可手动运行一次任务检查结果。QX 将当前账号的 Cookie、浏览器标识和配套 App 请求头保存在本机 `qidian_val`，切换账号后请重新刷新。
 
 任务先查询本周记录。今天已签时直接显示当天奖励，未签时只提交一次，再核对同一账号当天的记录。脚本不补签、不抽奖、不兑换，也不消耗点币。若提交超时或复查未确认，请先在 App 查看结果。
+
+### 只用 iPhone 查看和跟进福利
+
+1. 在 iPhone 设置中允许 Quantumult X 发送通知。确认已更新脚本，使用支持 [脚本参数](https://github.com/crossutility/Quantumult-X/blob/master/sample-task.js) 的 QX 1.5.6 build 918 或更新版本，再按需添加上面两条带 `#mode=` 的任务。请保留完整地址和参数，缺少参数会按每日签到运行。
+2. **福利提醒**默认在手机当地时间 20:00 查询一次福利中心。只有还有任务未做或奖励待领时才发提醒，同一账号当天不重复提醒。通知按项列出奖励预告，「惊喜礼包」的内容以结算为准。可单独修改任务的执行时间。
+3. **轻点通知**尝试在起点内打开福利中心。跳转地址根据抓包里的站内链接格式推断，不同版本的 App 可能只打开首页。请在起点内自行完成任务，广告由 App 展示和结算。
+4. **奖励复查**每 5 分钟检查本机标记。通常 App 返回福利中心后会自行刷新，脚本收到页面数据就清除标记。若收到结算后仍未刷新，脚本在 15 分钟内只补查一次福利页。空奖励也能触发累计进度复查。未触发、账号切换或记录过期时不发送查询。复查失败只写日志，保留奖励记录。
+
+如果轻点通知没有打开起点，可用 iPhone 自带的「快捷指令」作为备用入口。新建名为 **打开起点福利** 的快捷指令，添加「打开 App」并选择「起点读书」。把提醒任务地址末尾的 `#mode=remind` 改为 `#mode=remind&open=shortcut`。这样轻点提醒会[运行该快捷指令](https://support.apple.com/zh-cn/guide/shortcuts/apd624386f42/ios)，进入 App 后再点「福利中心」。其他任务也可分别设置，原签到地址后追加 `#open=shortcut`，复查地址使用 `#mode=review&open=shortcut`。通知链接不携带 Cookie 或账号信息。
 
 **查看每日福利**
 

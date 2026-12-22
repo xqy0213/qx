@@ -49,12 +49,16 @@ function withExtra(count=9,process=0,received=0) {
     ];
     return response;
 }
-async function run(replies, {db=account(), req, response=week(true),time=day}={}) {
-    const calls=[], logs=[], notices=[];
+async function run(replies, {db=account(), req, response=week(true),time=day,variables}={}) {
+    const calls=[], logs=[], notices=[],links=[];
     let done=0;
     const context = {
         console:{log:line=>logs.push(line)},
-        $notify:(...args)=>notices.push(args.join(' ')),
+        Date:class extends Date {static now(){return time;}},
+        $notify:(title,subtitle,message,opts)=>{
+            notices.push([title,subtitle,message].join(' '));
+            links.push(opts?.['open-url']);
+        },
         $done:value=>{assert.deepEqual(Object.keys(value),[]);done++;},
         $prefs:{
             valueForKey:key=>db[key],
@@ -67,6 +71,7 @@ async function run(replies, {db=account(), req, response=week(true),time=day}={}
             return reply?.statusCode ? reply : {statusCode:200,body:JSON.stringify(reply)};
         }}
     };
+    if (variables) context.$environment={variables};
     if (req) {
         context.$request=req;
         context.$response={statusCode:200,body:JSON.stringify(response),headers:{Date:new Date(time).toUTCString()}};
@@ -85,7 +90,7 @@ async function run(replies, {db=account(), req, response=week(true),time=day}={}
         assert.equal(c.headers['User-Agent'],ua);
         if (c.headers.SDKSign) assert.equal(c.headers.tstamp, 'TEST_TIME');
     }
-    return {calls,output,notice:notices.join('\n')};
+    return {calls,output,notice:notices.join('\n'),links};
 }
 
 test('起点只从福利中心成功返回的登录会话采集，失败不覆盖，不混用残缺的上下文',async()=>{
@@ -298,12 +303,80 @@ test('缺失事件、其他页面或账号、非起点广告、过期和匹配�
     }
 });
 
+test('iPhone 提醒只查福利，预告与到账分开，同日不重复，通知不携带登录参数',async()=>{
+    const db=account(),variables={mode:'remind'};
+    const response=withExtra(7,3);
+    response.Data.DailyBenefitModule.TaskList[8].Desc='10点章节卡 ×2';
+    const first=await run([response],{db,variables});
+    assert.deepEqual(first.calls.map(c=>[c.method,c.url]),[['GET',pageUrl]]);
+    assert.match(first.notice,/每日.*7\/9/);
+    assert.match(first.notice,/奖励预告/);
+    assert.match(first.notice,/第8项.*惊喜礼包/);
+    assert.match(first.notice,/第9项.*10点章节卡 ×2/);
+    assert.match(first.notice,/待领取/);
+    assert.doesNotMatch(first.notice,/2点币|已签到|今日记录的奖励/);
+    assert.deepEqual(first.links,['QDReader://h5.if.qidian.com/new/welfareCenter/?_viewmode=0&_smode=1']);
+    assert.equal(JSON.parse(db.qidian_welfare).events.length,0);
+    assert.equal((await run([response],{db,variables})).notice,'');
+    const next=await run([page(1,day+86400000)],{db,variables:{...variables,open:'shortcut'},time:day+86400000});
+    assert.equal(decodeURIComponent(next.links[0]),'shortcuts://run-shortcut?name=打开起点福利');
+});
+
+test('已完成任务静默，额外任务仍有进度时提醒，账号或日期异常不发送旧进度',async()=>{
+    const variables={mode:'remind'};
+    const complete=withExtra(9,3,1);
+    complete.Data.VideoRewardTab.TaskList.pop();
+    assert.equal((await run([complete],{variables})).notice,'');
+    assert.equal((await run([page(9)],{variables})).notice,'');
+    const extra=await run([withExtra(9,1)],{variables});
+    assert.match(extra.notice,/1\/3/);
+    assert.match(extra.notice,/10点章节卡/);
+    assert.doesNotMatch(extra.notice,/已领取/);
+    const wrong=withExtra(1);
+    wrong.Data.Guid='23456';
+    for(const response of [wrong,page(4,day-86400000)]) {
+        assert.doesNotMatch((await run([response],{variables})).notice,/奖励预告|4\/9|1\/9/);
+    }
+    assert.equal((await run([week(false)],{variables:{mode:'typo'}})).calls.length,0);
+});
+
+test('复查只对近期未刷新结算发起一次 GET，刷新过、无任务、跨天和过期均不请求',async()=>{
+    const db=account(),variables={mode:'review'};
+    const review=(time=day+120000)=>run([withExtra(8)],{db,variables,time});
+    assert.equal((await review()).calls.length,0);
+    await refresh(db,withExtra(7));
+    await observe(db,reward('+2点币'));
+    const checked=await review();
+    assert.deepEqual(checked.calls.map(c=>[c.method,c.url]),[['GET',pageUrl]]);
+    assert.match(checked.notice,/点币 \+2/);
+    assert.match(checked.notice,/8\/9/);
+    assert.equal((await review()).calls.length,0);
+    await observe(db,reward('10点章节卡'),day+240000);
+    await refresh(db,withExtra(9));
+    assert.equal((await review(day+300000)).calls.length,0);
+    await observe(db,reward(),day+310000);
+    assert.equal((await review(day+360000)).calls.length,1);
+    await observe(db,reward(),day+400000);
+    assert.equal((await review(day+2000000)).calls.length,0);
+    assert.equal((await review(day+86400000)).calls.length,0);
+});
+
+test('复查失败后保留奖励，等待 App 刷新，不循环重试或反复弹窗',async()=>{
+    const db=account(),options={db,variables:{mode:'review'},time:day+30000};
+    await observe(db,reward('月票'));
+    const fail=await run([new Error('private-error')],options);
+    assert.equal(fail.calls.length,1);
+    assert.equal(fail.notice,'');
+    assert.equal((await run([],options)).calls.length,0);
+    assert.match((await refresh(db,page(2))).notice,/月票 × 1/);
+});
+
 test('README 与起点脚本配置一致，包含可选诊断，不拦截签到',()=>{
     const readme=fs.readFileSync(require.resolve('../README.md'),'utf8');
     const config=readme.match(/```ini\r?\n[\s\S]*?```/g)?.find(block=>block.includes('qidian.js'));
     assert.ok(config);
     const rules=config.split(/\r?\n/).filter(line=>line.includes('qidian.js'));
-    assert.equal(rules.length,6);
+    assert.equal(rules.length,8);
     assert.ok(rules.every(rule=>script.includes(rule)));
     const regex=new RegExp(rules[0].split(' ')[0]);
     assert.ok(regex.test(statusUrl));
@@ -315,5 +388,7 @@ test('README 与起点脚本配置一致，包含可选诊断，不拦截签到'
     assert.ok(new RegExp(rules[3].split(' ')[0]).test(clickUrl));
     assert.ok(new RegExp(rules[4].split(' ')[0]).test(adUrl));
     assert.match(rules[5],/^13 0 \* \* \* .*qidian\.js, tag=起点读书每日福利, enabled=true$/);
+    assert.match(rules[6],/^0 20 .*qidian\.js#mode=remind,/);
+    assert.match(rules[7],/^0,5,10,15,20,25,30,35,40,45,50,55 .*qidian\.js#mode=review,/);
     assert.match(config,/^hostname = h5\.if\.qidian\.com, magev6\.if\.qidian\.com, path\.book\.qq\.com, ii\.gdt\.qq\.com\r?$/m);
 });
