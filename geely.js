@@ -4,6 +4,8 @@ QX 重写和定时任务都从 GitHub 加载，无需下载本地副本。合并
 启用重写后进入吉利汽车「我的」，若提示缺少用户 ID，再刷新「我的动态」。
 青龙环境变量 geely_val={"token":"登录令牌","devicesn":"设备号","userId":"字符串ID","appVersion":"4.0.0"}
 版本号可选，QX 从请求头自动更新。每天按北京时间记录进度。
+签到后默认公开发布一条动态、评论自己的历史动态。QX 仅签到时在任务 URL 后加 #publish=0&comment=0。
+青龙可在 geely_val 中设置 "publish":false 或 "comment":false，分别关闭。
 
 [rewrite_local]
 ^https?:\/\/app\.geely\.com\/my\/(?:getMyCenterCounts|getActionPost)(?:\?.*)?$ url script-response-body https://raw.githubusercontent.com/xqy0213/qx/master/geely.js
@@ -137,11 +139,12 @@ function createApi({token, devicesn, appVersion = '4.0.0'}) {
         return request(options, action);
     }
 
-    function signed(action, path, params) {
-        const data = {...params, cId: 'BLqo2nmmoPgGuJtFDWlUjRI2b1b', ts: String(Math.floor(Date.now() / 1000))};
-        const query = Object.keys(data).sort().map(k => k + '=' + data[k]).join('&');
+    function signed(action, path, params, time = Date.now()) {
+        const data = {...params, cId: 'BLqo2nmmoPgGuJtFDWlUjRI2b1b', ts: String(Math.floor(time / 1000))};
+        // 顶层评论的 parentId 保留在 JSON 中，空字符串不参与签名。
+        const query = Object.keys(data).sort().filter(k => data[k] !== '').map(k => k + '=' + data[k]).join('&');
         const input = query + "0]3K@'9MK+6Jf";
-        const sign = isNode ? require('crypto').createHash('md5').update(input).digest('hex') : md5Ascii(input);
+        const sign = isNode ? require('crypto').createHash('md5').update(input).digest('hex') : md5Utf8(input);
         return call(action, path, data, {'X-Data-Sign': sign, sweet_security_info: security});
     }
     return {call, signed};
@@ -151,20 +154,21 @@ function requireSuccess(result, action) {
     if (result.code !== 'success') throw new Error(action + '失败：' + (result.message || result.code));
 }
 
+const pageSize = 20;
+async function queryPage(api, userId, pageNum) {
+    const result = await api.call('查询我的动态', '/api/v2/topicContent/queryMy',
+        {pageSize, contentType: 1, userId, pageNum});
+    requireSuccess(result, '查询我的动态');
+    log(`动态第 ${pageNum} 页，共 ${result.data?.total ?? '未知'} 条，本页 ${result.data?.list?.length ?? 0} 条`);
+    return result.data;
+}
+
 async function randomPost(api, userId) {
-    const pageSize = 20;
-    async function queryPage(pageNum) {
-        const result = await api.call('查询我的动态', '/api/v2/topicContent/queryMy',
-            {pageSize, contentType: 1, userId, pageNum});
-        requireSuccess(result, '查询我的动态');
-        log(`动态第 ${pageNum} 页，共 ${result.data?.total ?? '未知'} 条，本页 ${result.data?.list?.length ?? 0} 条`);
-        return result.data;
-    }
-    const first = await queryPage(1);
+    const first = await queryPage(api, userId, 1);
     if (!first?.list?.length) throw new Error('我的动态为空，本次未签到');
     // 从全部动态均匀抽取，目标不在第一页时才追加一次查询。
     const index = Math.floor(Math.random() * (Number(first.total) || first.list.length));
-    const page = index < pageSize ? first : await queryPage(Math.floor(index / pageSize) + 1);
+    const page = index < pageSize ? first : await queryPage(api, userId, Math.floor(index / pageSize) + 1);
     const post = page?.list?.[index % pageSize];
     if (typeof post?.id !== 'string' || !/^\d+$/.test(post.id) || typeof post.likeFlag !== 'boolean') {
         throw new Error('无法确认动态 ID 或点赞状态，本次未签到');
@@ -198,6 +202,149 @@ async function likeBeforeSign(api, userId, key, state, today) {
     report(post.likeFlag || pending ? '重新点赞成功' : '点赞成功');
 }
 
+// 只发布开放式用车问题，不编造用车经历。按北京时间轮换，同一天重跑保持一致。
+const topics = [
+    '地下车库的楼层和分区特别多，大家停车后习惯拍柱号，还是用手机记位置？',
+    '车里的充电线怎么收纳，才能随手拿到又不缠成一团？',
+    '周末自驾选目的地，你会为了一家小店特意绕一段路吗？',
+    '后备厢里哪件收纳用品最值得留个位置？折叠箱和分隔网有点难选。',
+    '导航里有哪些平时不显眼、用过一次就离不开的小功能？',
+    '车友们洗车更喜欢自己动手，还是交给洗车店？最费时间的是哪一步？',
+    '走同一条通勤路线久了，你会偶尔换条路看看沿途的风景吗？',
+    '车机首页只能留三个快捷入口的话，大家会选哪三个？',
+    '雨天上车，湿伞放在哪里既顺手又不会弄湿座椅？',
+    '长途自驾的歌单，大家习惯提前整理还是让同行的人点歌？',
+    '车里常用的纸巾，放在门板、扶手箱还是椅背更方便？',
+    '第一次去一座陌生的城市，你会先查好停车场，还是到了附近再找？',
+    '带家人自驾出门，大家通常怎么安排沿途休息的小站？',
+    '有没有哪条适合周末慢慢开的风景路，值得专门去一趟？',
+    '车钥匙和家门钥匙，大家会挂在一起还是分开放？',
+    '车里清理灰尘的小工具，软毛刷和迷你吸尘器哪个用得更多？',
+    '在停车场找车，大家觉得记住电梯口还是记住车位号更管用？',
+    '如果给车机语音助手加一个新功能，你最想让它帮你做什么？',
+    '郊游带的折叠桌椅，大家怎么在后备厢里固定和收纳？',
+    '自驾途中拍车和风景，你更喜欢清晨的光线还是傍晚的光线？',
+    '车友们平时怎样记录保养项目和日期？用手机日历还是保留纸质清单？',
+    '车里有哪些看似不起眼、用起来却特别顺手的小设计？',
+    '商场停车遇到好几个入口，大家会看导航推荐还是选离目的地最近的入口？',
+    '周末短途自驾，大家更愿意去湖边、山里还是逛一座小镇？',
+    '车内收纳只能改善一个地方的话，你会选扶手箱、门板还是后备厢？',
+    '手机连车机以后，你最常用的是听歌、导航还是听播客？',
+    '后排坐满人的时候，大家会把随身背包放在哪里比较方便？',
+    '洗完车最有成就感的瞬间，是车漆重新发亮还是玻璃变得透亮？',
+    '如果能把一个车机菜单里的功能变成实体按键，大家会选哪个？',
+    '长途出发前整理行李，大家会把哪些东西留在后备厢最外侧？',
+    '有没有一首歌，一听到就会想起某段自驾旅程？'
+];
+
+function commentFor(post, day) {
+    const groups = [
+        [/停车|车位|车库/, ['再补个问题，大家停车后会顺手拍下车位号吗？', '说到停车，最想听听大家在多层车库里找车的办法。']],
+        [/收纳|后备厢|扶手箱/, ['还想了解一下，大家会把常用和不常用的物品分区放吗？', '收纳除了整齐，取东西方便也很重要。']],
+        [/车机|导航/, ['也想听听车友们最常用的快捷操作。', '再聊聊车机，大家更喜欢语音操作还是点屏幕？']],
+        [/自驾|长途|旅行/, ['自驾路上，偶然遇到的风景也值得留个纪念。', '再问问大家，选自驾路线时更看重沿途风景还是到达时间？']],
+        [/洗车|清理/, ['顺便问问，车内的小缝隙大家怎么清理？', '也想听听大家有哪些省事的清洁小工具。']],
+        [/签到|打卡/, ['翻到这条打卡，祝车友们出发顺利，平安到家。', '给这条老打卡补一句，愿大家一路都有好心情。',
+            '回看之前的签到，日子过得真快。', '给过去的打卡留个脚印，祝大家一路顺风。',
+            '又翻到这条签到，愿每一趟出行都顺顺利利。', '在这条打卡下许个小愿望，多些时间去看看沿途风景。']]
+    ];
+    const texts = groups.find(([pattern]) => pattern.test(post.content || ''))?.[1] ||
+        ['回来看一眼这条旧动态，给当时的自己留个脚印。', '翻翻以前的记录，有些小事也值得记下来。', '把这条留作纪念，也祝车友们出行顺利。'];
+    return texts[day % texts.length];
+}
+
+function eligible(post, userId, midnight, publishedId) {
+    return post?.userId === userId && post.contentType === 1 &&
+        typeof post.id === 'string' && /^\d+$/.test(post.id) && post.id !== publishedId &&
+        post.auditStatus === 2 && post.machineAuditStatus === 1 && post.isVisible === true &&
+        /^\d{13}$/.test(post.publishTimestamp) && Number(post.publishTimestamp) < midnight;
+}
+
+async function historyPost(api, userId, midnight, publishedId) {
+    // 发布后重新读取审核状态，随机选页；整页无符合条件的记录时继续查下一页。
+    const first = await queryPage(api, userId, 1);
+    if (!first?.list?.length) return null;
+    const total = Number(first.total) || first.list.length;
+    const pages = Math.ceil(total / pageSize);
+    const start = Math.floor(Math.random() * total / pageSize);
+    for (let n = 0; n < pages; n++) {
+        const page = (start + n) % pages + 1;
+        const data = page === 1 ? first : await queryPage(api, userId, page);
+        const list = (data?.list || []).filter(post => eligible(post, userId, midnight, publishedId));
+        log(`第 ${page} 页可评论的本人历史动态 ${list.length} 条`);
+        if (list.length) return list[Math.floor(Math.random() * list.length)];
+    }
+    return null;
+}
+
+async function community(api, account, today) {
+    const {userId} = account;
+    const config = isQX && typeof $environment !== 'undefined' ? $environment.variables || {} : account;
+    const key = 'geely_community_' + userId;
+    const midnight = Date.parse(today + 'T00:00:00+08:00');
+    const day = Math.floor(midnight / 86400000) + Number(userId.slice(-4));
+    function progress() {
+        const state = read(key);
+        return state.day === today ? state : {day: today};
+    }
+    function needed(name, label) {
+        const flag = config[name];
+        if (flag !== undefined && ![true, 1, '1', 'true'].includes(flag)) return false;
+        const status = progress()[name];
+        if (status === 'pending') report(label + '上次结果未确认，今日不再自动提交');
+        return status !== 'done' && status !== 'pending';
+    }
+
+    const publish = needed('publish', '发布动态');
+    const comment = needed('comment', '评论动态');
+    if (!publish && !comment) return;
+
+    const clock = await api.call('查询服务器时间', '/api/v1/api/close/currentTime');
+    const serverTime = Number(clock?.data) * 1000;
+    if (clock?.code !== 'success' || !(serverTime >= midnight && serverTime < midnight + 86400000)) {
+        throw new Error('服务器日期无法确认，跳过发布和评论');
+    }
+    const offset = serverTime - Date.now();
+
+    async function submit(name, label, path, params) {
+        const state = progress();
+        if (state[name] === 'done' || state[name] === 'pending') return;
+        const time = Date.now() + offset;
+        if (time >= midnight + 86400000) throw new Error('已跨天，停止社区任务');
+        // 先写入待确认标记。超时或中断后不能确定是否已发出，避免重跑重复公开发言。
+        if (!save(key, {...state, [name]: 'pending'})) throw new Error('无法保存进度，跳过' + label);
+        let result;
+        try {
+            result = await api.signed(label, path, params, time);
+        } catch (error) {
+            throw new Error(error.message + '，结果未确认，请到 App 核实，今日不再自动提交');
+        }
+        const next = {...progress(), [name]: result.code === 'success' ? 'done' : 'failed'};
+        if (name === 'publish' && result.code === 'success' && typeof result.data === 'string') {
+            next.publishedId = result.data;
+        }
+        if (!save(key, next)) report(label + '进度保存失败');
+        requireSuccess(result, label);
+        report(label + '已提交');
+    }
+
+    if (publish) {
+        const content = topics[day % topics.length];
+        privateValues.push(content);
+        try {
+            await submit('publish', '发布动态', '/api/v3/topicContent/create/risk', {content, contentType: 1});
+        } catch (error) { report(error.message); }
+    }
+    if (comment) {
+        const post = await historyPost(api, userId, midnight, progress().publishedId);
+        if (!post) return report('没有审核正常且可见的本人历史动态，跳过评论');
+        const content = commentFor(post, day);
+        privateValues.push(post.id, content);
+        await submit('comment', '评论动态', '/api/v2/comment/publisherComment/risk',
+            {id: post.id, content, parentId: '', type: '2'});
+    }
+}
+
 async function main() {
     const account = read(accountKey);
     privateValues.push(account.token, account.devicesn, account.userId);
@@ -212,16 +359,20 @@ async function main() {
     log(`登录信息完整，北京日期 ${today}，App 版本 ${account.appVersion || '4.0.0'}`);
     const key = 'geely_like_' + userId;
     const state = read(key);
-    if (state.signedDay === today) {
-        report('今日已签到，无需重复操作');
-        return;
-    }
     const api = createApi(account);
-    await likeBeforeSign(api, userId, key, state, today);
-    const result = await api.signed('签到', '/api/v1/userSign/sign/risk');
-    report('签到：' + (result.message || result.code));
-    if (result.code !== 'success' && !/^(您|您今日|今日|今天)?已签到/.test(result.message || '')) return;
-    if (!save(key, {day: today, signedDay: today})) report('无法保存签到记录');
+    const signed = state.signedDay === today;
+    if (signed) {
+        report('今日已签到，跳过点赞和签到');
+    } else {
+        await likeBeforeSign(api, userId, key, state, today);
+        const result = await api.signed('签到', '/api/v1/userSign/sign/risk');
+        report('签到：' + (result.message || result.code));
+        if (result.code !== 'success' && !/^(您|您今日|今日|今天)?已签到/.test(result.message || '')) return;
+        if (!save(key, {day: today, signedDay: today})) report('无法保存签到记录');
+    }
+    try { await community(api, account, today); }
+    catch (error) { report(error.message); }
+    if (signed) return;
 
     // 两项统计互不依赖，单项超时不影响另一项或签到结果。
     function statError(error) {
@@ -238,8 +389,9 @@ async function main() {
     if (energy?.code === 'success' && energy.data?.total != null) report('能量体：' + Number(energy.data.total));
 }
 
-// 仅处理上述协议的 ASCII 字段。按 MD5 标准分块，免下载和执行外部脚本。
-function md5Ascii(input) {
+// QX 中将中文等非 ASCII 文本转换为 UTF-8 字节，字节长度参与 MD5 填充。
+function md5Utf8(text) {
+    const input = encodeURIComponent(text).replace(/%([\da-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
     const words = new Uint32Array(Math.ceil((input.length + 9) / 64) * 16);
     for (let i = 0; i < input.length; i++) words[i >> 2] |= input.charCodeAt(i) << ((i % 4) * 8);
     words[input.length >> 2] |= 0x80 << ((input.length % 4) * 8);

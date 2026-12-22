@@ -19,7 +19,7 @@ const page = (likeFlag, total = 1) => ({...ok, data: {total, list: [{id, likeFla
 const storage = () => ({geely_val: JSON.stringify(account)});
 
 // 只提供 QX 接口，任何未预期请求都会留在 calls 中，禁止访问网络。
-async function run(replies, {db = storage(), request, random = 0, time = '2026-12-31T16:01:00Z'} = {}) {
+async function runQX(replies, {db = storage(), request, random = 0, time = '2026-12-31T16:01:00Z', variables} = {}) {
     const calls = [], logs = [], notifications = [];
     let active = 0, peak = 0, done = 0;
     const math = Object.create(Math);
@@ -50,6 +50,7 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
             setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
             $done() { done++; resolve(); }
         };
+        if (variables) context.$environment = {variables};
         if (request) context.$request = request;
         vm.runInNewContext(source, context, {timeout: 1000});
     });
@@ -60,6 +61,9 @@ async function run(replies, {db = storage(), request, random = 0, time = '2026-1
     assert.ok(calls.every(c => c.url.origin === 'https://app.geely.com'));
     return {calls, paths: calls.map(c => c.url.pathname), log: logs.join('\n'), peak, notifications};
 }
+
+// 原签到用例单独覆盖关闭两项社区任务时的行为。
+const run = (replies, options) => runQX(replies, {...options, variables: {publish: '0', comment: '0'}});
 
 test('请求头采集不需要请求体，保留 19 位用户 ID 和版本号', async () => {
     const db = {};
@@ -198,7 +202,7 @@ test('青龙复用现有环境变量和 box.dat，成功后不重复签到', asy
     const calls = [], notifications = [];
     let saved = JSON.stringify({other: 'unchanged'});
     const context = {
-        process: {env: {GEELY_VAL: JSON.stringify(account)}},
+        process: {env: {GEELY_VAL: JSON.stringify({...account, publish:false, comment:false})}},
         module: {exports: {}}, AbortSignal, console: {log() {}},
         require: name => {
             if (name === 'crypto') return require('node:crypto');
@@ -223,4 +227,89 @@ test('青龙复用现有环境变量和 box.dat，成功后不重复签到', asy
     assert.equal(notifications.length, 2);
     assert.match(notifications[1], /今日已签到/);
     assert.equal(context.process.exitCode, undefined);
+});
+
+const clockApi = '/api/v1/api/close/currentTime';
+const publish = '/api/v3/topicContent/create/risk';
+const comment = '/api/v2/comment/publisherComment/risk';
+const server = {...ok, data: String(Date.parse('2026-12-31T16:01:03Z') / 1000)};
+const posted = {...ok, data:'2000000000000000002'};
+const old = {id, userId, contentType:1, auditStatus:2, machineAuditStatus:1, isVisible:true,
+    publishTimestamp:String(Date.parse('2026-12-31T15:59:59Z')), content:'签到'};
+const history = (list, total=list.length) => ({...ok, data:{total,list}});
+const signed = () => ({...storage(), ['geely_like_' + userId]:JSON.stringify({signedDay:'2027-01-01',day:'2027-01-01'})});
+
+test('默认签到后发布用车话题并评论本人的旧动态，中文签名匹配标准库，重跑无重复请求', async () => {
+    const db = storage();
+    const {paths,calls,log} = await runQX([page(false),ok,ok,server,posted,history([old]),ok,ok,ok], {db});
+    assert.deepEqual(paths,[feed,like,sign,clockApi,publish,feed,comment,stats,energy]);
+    const post = calls[4].body, reply = calls[6].body;
+    assert.equal(post.contentType,1);
+    assert.match(post.content,/？/);
+    assert.equal(reply.id,id);
+    assert.equal(reply.type,'2');
+    assert.equal(reply.parentId,'');
+    assert.match(reply.content,/[一-龥]/);
+    for(const {body,headers} of [calls[4],calls[6]]) {
+        assert.equal(body.ts,server.data);
+        const query=Object.keys(body).sort().filter(k=>body[k]!=='').map(k=>k+'='+body[k]).join('&');
+        assert.equal(headers['X-Data-Sign'],createHash('md5').update(query+"0]3K@'9MK+6Jf").digest('hex'));
+        assert.ok(!log.includes(body.content));
+    }
+    assert.deepEqual((await runQX([],{db})).paths,[]);
+});
+
+test('审核中、不可见、非本人、当天、非动态、状态缺失都不评论，能翻页找到合格记录', async () => {
+    const bad = [{isVisible:false},{auditStatus:4},{auditStatus:1},{machineAuditStatus:0},
+        {auditStatus:undefined},{machineAuditStatus:undefined},{isVisible:undefined},{userId:'99999'},
+        {publishTimestamp:'bad'},{publishTimestamp:String(Date.parse('2026-12-31T16:00:00Z'))},
+        {contentType:2}].map((p,i)=>({...old,...p,id:String(100+i)}));
+    const variables = {publish:'0'};
+    const none = await runQX([server,history(bad)],{db:signed(),variables});
+    assert.deepEqual(none.paths,[clockApi,feed]);
+    assert.match(none.log,/跳过评论/);
+    const next = await runQX([server,history(bad,21),history([old],21),ok],{db:signed(),variables});
+    assert.deepEqual(next.paths,[clockApi,feed,feed,comment]);
+    assert.equal(next.calls[2].body.pageNum,2);
+    assert.equal(next.calls[3].body.id,id);
+});
+
+test('评论随机选择合格历史动态，排除刚发布的 ID，发布和评论独立补跑', async () => {
+    const db = signed();
+    const first = await runQX([server,posted],{db,variables:{comment:'false'}});
+    assert.deepEqual(first.paths,[clockApi,publish]);
+    const list = history([old,{...old,id:'3333',content:'停车'},{...old,id:posted.data}]);
+    const second = await runQX([server,list,ok],{db,random:0.99});
+    assert.deepEqual(second.paths,[clockApi,feed,comment]);
+    assert.equal(second.calls[2].body.id,'3333');
+    assert.match(second.calls[2].body.content,/车位|停车/);
+});
+
+test('签到失败禁止发言，发布超时不重发，明确失败的评论可以单独重跑', async () => {
+    assert.deepEqual((await runQX([page(false),ok,fail])).paths,[feed,like,sign]);
+    const db=signed();
+    const first=await runQX([server,new Error('timeout'),history([old]),fail],{db});
+    assert.deepEqual(first.paths,[clockApi,publish,feed,comment]);
+    assert.match(first.log,/未确认/);
+    const retry=await runQX([server,history([old]),ok],{db});
+    assert.deepEqual(retry.paths,[clockApi,feed,comment]);
+    assert.match(retry.log,/待确认|未确认/);
+});
+
+test('服务器日期不匹配时不发言，社区接口异常不阻断签到统计', async () => {
+    const result = await runQX([page(false),ok,ok,{...server,data:'1700000000'},ok,ok]);
+    assert.deepEqual(result.paths,[feed,like,sign,clockApi,stats,energy]);
+    assert.match(result.log,/服务器日期/);
+    const db = signed();
+    const retry = await runQX([server,posted,history([old]),ok],{db});
+    assert.deepEqual(retry.paths,[clockApi,publish,feed,comment]);
+});
+
+test('签到接口提示今天已签到时仍能执行社区任务，评论超时后不会重复发言', async () => {
+    const db = storage();
+    const result = await runQX([page(false),ok,{code:'fail',message:'您已签到，请勿重复操作！'},
+        server,posted,history([old]),new Error('timeout'),ok,ok],{db});
+    assert.deepEqual(result.paths,[feed,like,sign,clockApi,publish,feed,comment,stats,energy]);
+    assert.match(result.log,/评论动态.*未确认/);
+    assert.deepEqual((await runQX([],{db})).paths,[]);
 });
