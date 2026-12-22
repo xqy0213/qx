@@ -112,7 +112,9 @@ test('登录失效、HTML、网络超时和无效日期不会误签到或继续�
     assert.equal((await run([week([0,1]),{success:false,message:'private-error'}])).calls.length,2);
 });
 test('QX 任务与 MITM 配置匹配远程脚本，不拦截签到与补签写请求', () => {
-    const config = fs.readFileSync(require.resolve('../config/quantumult.conf'), 'utf8');
+    const readme = fs.readFileSync(require.resolve('../README.md'), 'utf8');
+    const config = readme.match(/```ini\r?\n[\s\S]*?```/g)?.find(block => block.includes('pttime.js'));
+    assert.ok(config, 'README 缺少 PTTime 配置');
     const lines = config.split(/\r?\n/).filter(line=>line.includes('https://raw.githubusercontent.com/xqy0213/qx/master/pttime.js'));
     assert.equal(lines.length, 3);
     for(const line of lines) assert.ok(code.includes(line));

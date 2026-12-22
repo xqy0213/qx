@@ -170,7 +170,9 @@ test('进入「我的」提示获取 Token，首次缺少用户 ID 时引导补�
 });
 
 test('吉利重写从 GitHub 加载，覆盖「我的」和「我的动态」，定时任务仍使用本地文件', () => {
-    const config = readFileSync(require.resolve('../config/quantumult.conf'), 'utf8');
+    const readme = readFileSync(require.resolve('../README.md'), 'utf8');
+    const config = readme.match(/```ini\r?\n[\s\S]*?```/g)?.find(block => block.includes('geely.js'));
+    assert.ok(config, 'README 缺少吉利汽车配置');
     const remote = 'https://raw.githubusercontent.com/xqy0213/qx/master/geely.js';
     const rule = config.split(/\r?\n/).find(line => line.endsWith(' url script-request-header ' + remote));
     assert.ok(rule && source.includes(rule));
